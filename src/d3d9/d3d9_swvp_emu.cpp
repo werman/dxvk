@@ -50,8 +50,9 @@ namespace dxvk {
 
     D3D9SWVPShaderGenerator(
       const DxvkShaderHash&             ShaderKey,
-      const D3D9CompactVertexElements&  Elements)
-    : m_key(ShaderKey), m_elements(Elements) { }
+      const D3D9CompactVertexElements&  Elements,
+            bool                        PackSubDword)
+    : m_key(ShaderKey), m_elements(Elements), m_packSubDword(PackSubDword) { }
 
     void convertShader(
             dxbc_spv::ir::Builder&    builder) {
@@ -194,8 +195,19 @@ namespace dxvk {
     DxvkShaderHash            m_key;
     D3D9CompactVertexElements m_elements;
 
+    // Device lacks 8-bit or 16-bit storage buffer access, so vertex
+    // elements with sub-dword components are packed into 32-bit words.
+    bool                      m_packSubDword = false;
+
     dxbc_spv::ir::BasicType GetTypeForDecltype(D3DDECLTYPE ty) {
       using namespace dxbc_spv;
+
+      // All sub-dword element types are either 4 or 8 bytes in size
+      if (m_packSubDword && IsSubDwordDecltype(ty)) {
+        bool twoDwords = ty == D3DDECLTYPE_SHORT4 || ty == D3DDECLTYPE_SHORT4N
+                      || ty == D3DDECLTYPE_USHORT4N || ty == D3DDECLTYPE_FLOAT16_4;
+        return ir::BasicType(ir::ScalarType::eU32, twoDwords ? 2u : 1u);
+      }
 
       switch (ty) {
         case D3DDECLTYPE_FLOAT1:
@@ -328,12 +340,14 @@ namespace dxvk {
             builder.makeConstant(0.0f), builder.makeConstant(1.0f)));
           value = builder.add(ir::Op::FMul(ir::ScalarType::eF32, value,
             builder.makeConstant(255.0f)));
-          return builder.add(ir::Op::ConvertFtoI(ir::ScalarType::eU8, value));
+          return builder.add(ir::Op::ConvertFtoI(m_packSubDword
+            ? ir::ScalarType::eU32 : ir::ScalarType::eU8, value));
 
         case D3DDECLTYPE_UBYTE4:
           value = builder.add(ir::Op::FClamp(ir::ScalarType::eF32, value,
             builder.makeConstant(0.0f), builder.makeConstant(255.0f)));
-          return builder.add(ir::Op::ConvertFtoI(ir::ScalarType::eU8, value));
+          return builder.add(ir::Op::ConvertFtoI(m_packSubDword
+            ? ir::ScalarType::eU32 : ir::ScalarType::eU8, value));
 
         case D3DDECLTYPE_SHORT2N:
         case D3DDECLTYPE_SHORT4N:
@@ -341,13 +355,13 @@ namespace dxvk {
             builder.makeConstant(-1.0f), builder.makeConstant(1.0f)));
           value = builder.add(ir::Op::FMul(ir::ScalarType::eF32, value,
             builder.makeConstant(32767.0f)));
-          return builder.add(ir::Op::ConvertFtoI(ir::ScalarType::eI16, value));
+          return convertToI16(builder, value);
 
         case D3DDECLTYPE_SHORT2:
         case D3DDECLTYPE_SHORT4:
           value = builder.add(ir::Op::FClamp(ir::ScalarType::eF32, value,
             builder.makeConstant(-32768.0f), builder.makeConstant(32767.0f)));
-          return builder.add(ir::Op::ConvertFtoI(ir::ScalarType::eI16, value));
+          return convertToI16(builder, value);
 
         case D3DDECLTYPE_USHORT2N:
         case D3DDECLTYPE_USHORT4N:
@@ -355,7 +369,8 @@ namespace dxvk {
             builder.makeConstant(0.0f), builder.makeConstant(1.0f)));
           value = builder.add(ir::Op::FMul(ir::ScalarType::eF32, value,
             builder.makeConstant(65535.0f)));
-          return builder.add(ir::Op::ConvertFtoI(ir::ScalarType::eU16, value));
+          return builder.add(ir::Op::ConvertFtoI(m_packSubDword
+            ? ir::ScalarType::eU32 : ir::ScalarType::eU16, value));
 
         case D3DDECLTYPE_DEC3N:
           value = builder.add(ir::Op::FClamp(ir::ScalarType::eF32, value,
@@ -372,6 +387,10 @@ namespace dxvk {
 
         case D3DDECLTYPE_FLOAT16_2:
         case D3DDECLTYPE_FLOAT16_4:
+          // Packed path converts pairs of f32 values in packElement
+          if (m_packSubDword)
+            return value;
+
           return builder.add(ir::Op::ConvertFtoF(ir::ScalarType::eF16, value));
 
         default:
@@ -381,12 +400,100 @@ namespace dxvk {
     }
 
 
+    dxbc_spv::ir::SsaDef convertToI16(
+            dxbc_spv::ir::Builder&      builder,
+            dxbc_spv::ir::SsaDef        value) {
+      using namespace dxbc_spv;
+
+      if (!m_packSubDword)
+        return builder.add(ir::Op::ConvertFtoI(ir::ScalarType::eI16, value));
+
+      // Sign bits above bit 15 are dropped when inserting into the dword
+      value = builder.add(ir::Op::ConvertFtoI(ir::ScalarType::eI32, value));
+      return builder.add(ir::Op::Cast(ir::ScalarType::eU32, value));
+    }
+
+
+    dxbc_spv::ir::SsaDef packDword(
+            dxbc_spv::ir::Builder&      builder,
+      const dxbc_spv::ir::SsaDef*       values,
+            uint32_t                    count,
+            uint32_t                    bits) {
+      using namespace dxbc_spv;
+
+      // Each insert replaces all bits above the previous field, so any
+      // sign bits of the lower fields get overwritten. Count is >= 2.
+      auto result = values[0u];
+
+      for (uint32_t i = 1u; i < count; i++) {
+        result = builder.add(ir::Op::IBitInsert(ir::ScalarType::eU32, result,
+          values[i], builder.makeConstant(i * bits), builder.makeConstant(bits)));
+      }
+
+      return result;
+    }
+
+
+    dxbc_spv::ir::SsaDef packSubDwordElement(
+            dxbc_spv::ir::Builder&      builder,
+      const D3D9CompactVertexElement&   element,
+            dxbc_spv::ir::BasicType     type,
+      const dxbc_spv::ir::SsaDef*       values) {
+      using namespace dxbc_spv;
+
+      std::array<ir::SsaDef, 2u> dwords = { };
+
+      switch (D3DDECLTYPE(element.Type)) {
+        case D3DDECLTYPE_D3DCOLOR: {
+          std::array<ir::SsaDef, 4u> bgra = { values[2u], values[1u], values[0u], values[3u] };
+          dwords[0u] = packDword(builder, bgra.data(), 4u, 8u);
+        } break;
+
+        case D3DDECLTYPE_UBYTE4:
+        case D3DDECLTYPE_UBYTE4N:
+          dwords[0u] = packDword(builder, values, 4u, 8u);
+          break;
+
+        case D3DDECLTYPE_SHORT2:
+        case D3DDECLTYPE_SHORT2N:
+        case D3DDECLTYPE_SHORT4:
+        case D3DDECLTYPE_SHORT4N:
+        case D3DDECLTYPE_USHORT2N:
+        case D3DDECLTYPE_USHORT4N:
+          for (uint32_t i = 0u; i < type.getVectorSize(); i++)
+            dwords[i] = packDword(builder, &values[2u * i], 2u, 16u);
+          break;
+
+        case D3DDECLTYPE_FLOAT16_2:
+        case D3DDECLTYPE_FLOAT16_4:
+          for (uint32_t i = 0u; i < type.getVectorSize(); i++) {
+            auto pair = builder.add(ir::Op::CompositeConstruct(
+              ir::BasicType(ir::ScalarType::eF32, 2u), values[2u * i], values[2u * i + 1u]));
+            dwords[i] = builder.add(ir::Op::ConvertF32toPackedF16(ir::ScalarType::eU32, pair));
+          }
+          break;
+
+        default:
+          dxbc_spv_unreachable();
+          return builder.makeUndef(type);
+      }
+
+      if (type.isScalar())
+        return dwords[0u];
+
+      return builder.add(ir::Op::CompositeConstruct(type, dwords[0u], dwords[1u]));
+    }
+
+
     dxbc_spv::ir::SsaDef packElement(
             dxbc_spv::ir::Builder&      builder,
       const D3D9CompactVertexElement&   element,
             dxbc_spv::ir::BasicType     type,
       const dxbc_spv::ir::SsaDef*       values) {
       using namespace dxbc_spv;
+
+      if (m_packSubDword && IsSubDwordDecltype(D3DDECLTYPE(element.Type)))
+        return packSubDwordElement(builder, element, type, values);
 
       switch (D3DDECLTYPE(element.Type)) {
         // Build vec4, but flip color components
@@ -421,6 +528,26 @@ namespace dxvk {
       }
     }
 
+    static bool IsSubDwordDecltype(D3DDECLTYPE ty) {
+      switch (ty) {
+        case D3DDECLTYPE_D3DCOLOR:
+        case D3DDECLTYPE_UBYTE4:
+        case D3DDECLTYPE_UBYTE4N:
+        case D3DDECLTYPE_SHORT2:
+        case D3DDECLTYPE_SHORT2N:
+        case D3DDECLTYPE_SHORT4:
+        case D3DDECLTYPE_SHORT4N:
+        case D3DDECLTYPE_USHORT2N:
+        case D3DDECLTYPE_USHORT4N:
+        case D3DDECLTYPE_FLOAT16_2:
+        case D3DDECLTYPE_FLOAT16_4:
+          return true;
+
+        default:
+          return false;
+      }
+    }
+
     static std::string GetSemanticName(D3DDECLUSAGE semantic) {
       return str::format(dxbc_spv::sm3::SemanticUsage(semantic));
     }
@@ -439,7 +566,17 @@ namespace dxvk {
     if (entry != m_modules.end())
       return entry->second;
 
-    Sha1Hash hash = Sha1Hash::compute(elements.data(), elements.size() * sizeof(elements[0]));
+    const auto& features = pDevice->GetDXVKDevice()->features();
+
+    bool packSubDword = !features.vk11.storageBuffer16BitAccess
+                     || !features.vk12.storageBuffer8BitAccess;
+
+    // Packed shaders have a different interface, keep their keys distinct
+    std::vector<uint8_t> hashData(elements.size() * sizeof(elements[0]) + 1u);
+    std::memcpy(hashData.data(), elements.data(), elements.size() * sizeof(elements[0]));
+    hashData.back() = uint8_t(packSubDword);
+
+    Sha1Hash hash = Sha1Hash::compute(hashData.data(), packSubDword ? hashData.size() : hashData.size() - 1u);
     DxvkShaderHash key(VK_SHADER_STAGE_GEOMETRY_BIT, 0u, hash.digest(), hash.digestLength());
 
     DxvkIrShaderCreateInfo createInfo = { };
@@ -449,7 +586,7 @@ namespace dxvk {
 
     if (!shader) {
       shader = pDevice->GetDXVKDevice()->createCachedShader(key.toString(), createInfo,
-        new D3D9SWVPShaderGenerator(key, elements));
+        new D3D9SWVPShaderGenerator(key, elements, packSubDword));
     }
 
     pDevice->GetDXVKDevice()->registerShader(shader);
